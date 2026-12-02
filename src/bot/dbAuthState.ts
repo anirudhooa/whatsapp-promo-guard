@@ -12,23 +12,16 @@ export async function useDbAuthState(
   store: PromoStore,
   tenantId: string
 ): Promise<{ state: AuthenticationState; saveCreds: () => Promise<void> }> {
-  const writeData = async (keyId: string, data: unknown): Promise<void> => {
-    const serialized = JSON.stringify(data, BufferJSON.replacer);
-    await store.setAuthValue(tenantId, keyId, serialized);
-  };
+  // Load all auth keys in one round-trip and serve reads from RAM
+  const cache = await store.getAllAuthValues(tenantId);
 
-  const readData = async <T>(keyId: string): Promise<T | null> => {
-    const raw = await store.getAuthValue(tenantId, keyId);
+  const parseValue = <T>(raw: string | undefined): T | null => {
     if (!raw) return null;
     return JSON.parse(raw, BufferJSON.reviver) as T;
   };
 
-  const removeData = async (keyId: string): Promise<void> => {
-    await store.deleteAuthValue(tenantId, keyId);
-  };
-
   const creds: AuthenticationCreds =
-    (await readData<AuthenticationCreds>('creds')) ?? initAuthCreds();
+    parseValue<AuthenticationCreds>(cache.get('creds')) ?? initAuthCreds();
 
   return {
     state: {
@@ -36,38 +29,48 @@ export async function useDbAuthState(
       keys: {
         get: async (type, ids) => {
           const data: { [id: string]: SignalDataTypeMap[typeof type] } = {};
-          await Promise.all(
-            ids.map(async (id) => {
-              let value = await readData<SignalDataTypeMap[typeof type]>(`${type}-${id}`);
-              if (type === 'app-state-sync-key' && value) {
-                value = proto.Message.AppStateSyncKeyData.fromObject(
-                  value as Record<string, unknown>
-                ) as unknown as SignalDataTypeMap[typeof type];
-              }
-              if (value) {
-                data[id] = value;
-              }
-            })
-          );
+          for (const id of ids) {
+            let value = parseValue<SignalDataTypeMap[typeof type]>(cache.get(`${type}-${id}`));
+            if (type === 'app-state-sync-key' && value) {
+              value = proto.Message.AppStateSyncKeyData.fromObject(
+                value as Record<string, unknown>
+              ) as unknown as SignalDataTypeMap[typeof type];
+            }
+            if (value) {
+              data[id] = value;
+            }
+          }
           return data;
         },
         set: async (data) => {
-          const tasks: Promise<void>[] = [];
+          const upserts: Array<{ keyId: string; valueJson: string }> = [];
+          const deletes: string[] = [];
+
           for (const category of Object.keys(data) as Array<keyof SignalDataTypeMap>) {
             const categoryData = data[category];
             if (!categoryData) continue;
             for (const id of Object.keys(categoryData)) {
               const value = categoryData[id];
               const keyId = `${category}-${id}`;
-              tasks.push(value ? writeData(keyId, value) : removeData(keyId));
+              if (value) {
+                const valueJson = JSON.stringify(value, BufferJSON.replacer);
+                cache.set(keyId, valueJson);
+                upserts.push({ keyId, valueJson });
+              } else {
+                cache.delete(keyId);
+                deletes.push(keyId);
+              }
             }
           }
-          await Promise.all(tasks);
+
+          await store.batchAuthUpdates(tenantId, upserts, deletes);
         },
       },
     },
     saveCreds: async () => {
-      await writeData('creds', creds);
+      const valueJson = JSON.stringify(creds, BufferJSON.replacer);
+      cache.set('creds', valueJson);
+      await store.setAuthValue(tenantId, 'creds', valueJson);
     },
   };
 }

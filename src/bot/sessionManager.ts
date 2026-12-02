@@ -172,6 +172,8 @@ export class SessionManager {
       logger: this.logger.child({ module: 'baileys', tenantId: session.tenantId }),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
+      connectTimeoutMs: 60_000,
+      defaultQueryTimeoutMs: 60_000,
     });
 
     session.socket = sock;
@@ -383,23 +385,28 @@ export class SessionManager {
       return [];
     }
 
-    const groupsMap = await session.socket.groupFetchAllParticipating();
-    const ownerJids = getOwnerJids(session.socket.user, session.socket.authState?.creds?.me);
+    try {
+      const groupsMap = await session.socket.groupFetchAllParticipating();
+      const ownerJids = getOwnerJids(session.socket.user, session.socket.authState?.creds?.me);
 
-    const groups = await Promise.all(
-      Object.values(groupsMap)
-        .filter((g) => isParticipantAdmin(g.participants, ownerJids, g.owner, g.ownerJid))
-        .map(async (g) => ({
-          groupJid: g.id,
-          subject: g.subject,
-          participantCount: g.participants.length,
-          isOwnerAdmin: true,
-          settings: await this.store.getGroupSettings(tenantId, g.id),
-          stats: await this.store.getGroupStats(tenantId, g.id),
-        }))
-    );
+      const groups = await Promise.all(
+        Object.values(groupsMap)
+          .filter((g) => isParticipantAdmin(g.participants, ownerJids, g.owner, g.ownerJid))
+          .map(async (g) => ({
+            groupJid: g.id,
+            subject: g.subject,
+            participantCount: g.participants.length,
+            isOwnerAdmin: true,
+            settings: await this.store.getGroupSettings(tenantId, g.id),
+            stats: await this.store.getGroupStats(tenantId, g.id),
+          }))
+      );
 
-    return groups.sort((a, b) => a.subject.localeCompare(b.subject));
+      return groups.sort((a, b) => a.subject.localeCompare(b.subject));
+    } catch (err) {
+      this.logger.warn({ err, tenantId }, 'Failed to fetch participating groups');
+      return [];
+    }
   }
 
   async disconnectAndWipe(tenantId: string): Promise<void> {

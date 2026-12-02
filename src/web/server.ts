@@ -156,7 +156,8 @@ export function createWebServer(
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       logger.error({ err }, 'HTTP request error');
-      sendJson(res, 500, { error: 'Internal server error' });
+      const message = err instanceof Error ? err.message : 'Internal server error';
+      sendJson(res, 500, { error: message });
     }
   });
 }

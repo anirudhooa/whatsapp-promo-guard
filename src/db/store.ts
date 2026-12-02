@@ -488,6 +488,40 @@ export class PromoStore {
     }));
   }
 
+  async getAllAuthValues(tenantId: string): Promise<Map<string, string>> {
+    const res = await this.client.execute({
+      sql: 'SELECT key_id, value_json FROM baileys_auth WHERE tenant_id = ?',
+      args: [tenantId],
+    });
+    const map = new Map<string, string>();
+    for (const row of res.rows) {
+      map.set(String(row.key_id), String(row.value_json));
+    }
+    return map;
+  }
+
+  async batchAuthUpdates(
+    tenantId: string,
+    upserts: Array<{ keyId: string; valueJson: string }>,
+    deletes: string[]
+  ): Promise<void> {
+    const stmts = [
+      ...upserts.map((u) => ({
+        sql: `INSERT INTO baileys_auth (tenant_id, key_id, value_json)
+              VALUES (?, ?, ?)
+              ON CONFLICT(tenant_id, key_id) DO UPDATE SET value_json = excluded.value_json`,
+        args: [tenantId, u.keyId, u.valueJson],
+      })),
+      ...deletes.map((keyId) => ({
+        sql: 'DELETE FROM baileys_auth WHERE tenant_id = ? AND key_id = ?',
+        args: [tenantId, keyId],
+      })),
+    ];
+    if (stmts.length > 0) {
+      await this.client.batch(stmts, 'write');
+    }
+  }
+
   async getAuthValue(tenantId: string, keyId: string): Promise<string | null> {
     const res = await this.client.execute({
       sql: 'SELECT value_json FROM baileys_auth WHERE tenant_id = ? AND key_id = ?',
