@@ -92,6 +92,9 @@ describe('PromoStore', () => {
     const stats = await store.getGroupStats(tenantId, '123@g.us');
     assert.equal(stats.totalBlocked, 2);
 
+    const allStats = await store.getAllGroupStats(tenantId);
+    assert.equal(allStats.get('123@g.us')?.totalBlocked, 2);
+
     await store.wipeTenantData(tenantId);
     assert.equal((await store.getGroupStats(tenantId, '123@g.us')).totalBlocked, 0);
   });

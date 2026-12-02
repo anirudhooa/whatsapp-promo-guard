@@ -84,6 +84,41 @@ export class PromoStore {
     this.client = client;
   }
 
+  private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransientSocket =
+          msg.includes('fetch failed') ||
+          msg.includes('other side closed') ||
+          msg.includes('ECONNRESET');
+        if (!isTransientSocket || attempt === 2) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
+  private execute(stmt: string | { sql: string; args?: Array<string | number | null> }) {
+    return this.withRetry(() => this.client.execute(stmt as never));
+  }
+
+  private executeMultiple(sql: string) {
+    return this.withRetry(() => this.client.executeMultiple(sql));
+  }
+
+  private executeBatch(
+    stmts: Array<{ sql: string; args?: Array<string | number | null> }>
+  ) {
+    return this.withRetry(() => this.client.batch(stmts as never, 'write'));
+  }
+
   static async open(opts: StoreOptions): Promise<PromoStore> {
     let client: Client;
     if (opts.tursoDatabaseUrl) {
@@ -107,18 +142,18 @@ export class PromoStore {
   }
 
   private async hasColumn(table: string, column: string): Promise<boolean> {
-    const res = await this.client.execute(`PRAGMA table_info(${table})`);
+    const res = await this.execute(`PRAGMA table_info(${table})`);
     return res.rows.some((r) => String(r.name) === column);
   }
 
   private async migrate(): Promise<void> {
-    const existingTables = await this.client.execute(
+    const existingTables = await this.execute(
       "SELECT name FROM sqlite_master WHERE type='table'"
     );
     const tableNames = new Set(existingTables.rows.map((r) => String(r.name)));
 
     if (tableNames.has('group_settings') && !(await this.hasColumn('group_settings', 'tenant_id'))) {
-      await this.client.executeMultiple(`
+      await this.executeMultiple(`
         DROP TABLE IF EXISTS group_settings;
         DROP TABLE IF EXISTS group_rules;
         DROP TABLE IF EXISTS user_strikes;
@@ -126,7 +161,7 @@ export class PromoStore {
       `);
     }
 
-    await this.client.executeMultiple(`
+    await this.executeMultiple(`
       CREATE TABLE IF NOT EXISTS tenants (
         tenant_id TEXT PRIMARY KEY,
         label TEXT NOT NULL,
@@ -196,7 +231,7 @@ export class PromoStore {
     const now = new Date().toISOString();
     const cleanLabel = label.trim() || 'My Workspace';
 
-    await this.client.execute({
+    await this.execute({
       sql: `INSERT INTO tenants (tenant_id, label, token_hash, store_previews, created_at)
             VALUES (?, ?, ?, 0, ?)`,
       args: [tenantId, cleanLabel, hashToken(accessToken), now],
@@ -214,7 +249,7 @@ export class PromoStore {
   }
 
   async getTenantByToken(accessToken: string): Promise<Tenant | null> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'SELECT tenant_id, label, store_previews, created_at FROM tenants WHERE token_hash = ?',
       args: [hashToken(accessToken)],
     });
@@ -229,7 +264,7 @@ export class PromoStore {
   }
 
   async getTenant(tenantId: string): Promise<Tenant | null> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'SELECT tenant_id, label, store_previews, created_at FROM tenants WHERE tenant_id = ?',
       args: [tenantId],
     });
@@ -244,7 +279,7 @@ export class PromoStore {
   }
 
   async listTenants(): Promise<Tenant[]> {
-    const res = await this.client.execute(
+    const res = await this.execute(
       'SELECT tenant_id, label, store_previews, created_at FROM tenants ORDER BY created_at ASC'
     );
     return res.rows.map((row) => ({
@@ -256,15 +291,77 @@ export class PromoStore {
   }
 
   async updateTenantPrivacy(tenantId: string, storePreviews: boolean): Promise<Tenant | null> {
-    await this.client.execute({
+    await this.execute({
       sql: 'UPDATE tenants SET store_previews = ? WHERE tenant_id = ?',
       args: [storePreviews ? 1 : 0, tenantId],
     });
     return this.getTenant(tenantId);
   }
 
+  async getAllGroupSettings(tenantId: string): Promise<Map<string, GroupSettings>> {
+    const res = await this.execute({
+      sql: 'SELECT * FROM group_settings WHERE tenant_id = ?',
+      args: [tenantId],
+    });
+    const map = new Map<string, GroupSettings>();
+    for (const row of res.rows) {
+      const groupJid = String(row.group_jid);
+      map.set(groupJid, {
+        tenantId: String(row.tenant_id),
+        groupJid,
+        enabled: Boolean(row.enabled),
+        aiEnabled: Boolean(row.ai_enabled),
+        deleteMessage: Boolean(row.delete_message),
+        warnUser: Boolean(row.warn_user),
+        maxStrikes: Number(row.max_strikes),
+        warnTemplate: String(row.warn_template),
+        updatedAt: String(row.updated_at),
+      });
+    }
+    return map;
+  }
+
+  defaultGroupSettings(tenantId: string, groupJid: string): GroupSettings {
+    return {
+      tenantId,
+      groupJid,
+      enabled: false,
+      aiEnabled: true,
+      deleteMessage: true,
+      warnUser: true,
+      maxStrikes: 3,
+      warnTemplate: DEFAULT_WARN_TEMPLATE,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getAllGroupStats(tenantId: string): Promise<Map<string, GroupStats>> {
+    const res = await this.execute({
+      sql: `SELECT
+              group_jid,
+              COUNT(*) as totalBlocked,
+              SUM(CASE WHEN source = 'rules' THEN 1 ELSE 0 END) as byRules,
+              SUM(CASE WHEN source = 'gemini' THEN 1 ELSE 0 END) as byAi,
+              COUNT(DISTINCT user_jid) as uniqueOffenders
+            FROM moderation_logs
+            WHERE tenant_id = ?
+            GROUP BY group_jid`,
+      args: [tenantId],
+    });
+    const map = new Map<string, GroupStats>();
+    for (const row of res.rows) {
+      map.set(String(row.group_jid), {
+        totalBlocked: Number(row.totalBlocked ?? 0),
+        byRules: Number(row.byRules ?? 0),
+        byAi: Number(row.byAi ?? 0),
+        uniqueOffenders: Number(row.uniqueOffenders ?? 0),
+      });
+    }
+    return map;
+  }
+
   async getGroupSettings(tenantId: string, groupJid: string): Promise<GroupSettings> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'SELECT * FROM group_settings WHERE tenant_id = ? AND group_jid = ?',
       args: [tenantId, groupJid],
     });
@@ -272,7 +369,7 @@ export class PromoStore {
 
     if (!row) {
       const now = new Date().toISOString();
-      await this.client.execute({
+      await this.execute({
         sql: `INSERT INTO group_settings (
           tenant_id, group_jid, enabled, ai_enabled, delete_message, warn_user, max_strikes, warn_template, updated_at
         ) VALUES (?, ?, 0, 1, 1, 1, 3, ?, ?)`,
@@ -317,7 +414,7 @@ export class PromoStore {
       updatedAt: new Date().toISOString(),
     };
 
-    await this.client.execute({
+    await this.execute({
       sql: `UPDATE group_settings
             SET enabled = ?, ai_enabled = ?, delete_message = ?, warn_user = ?, max_strikes = ?, warn_template = ?, updated_at = ?
             WHERE tenant_id = ? AND group_jid = ?`,
@@ -345,7 +442,7 @@ export class PromoStore {
   ): Promise<boolean> {
     const normalized = pattern.trim().toLowerCase();
     if (!normalized) return false;
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: `INSERT OR IGNORE INTO group_rules (tenant_id, group_jid, rule_type, pattern, created_at)
             VALUES (?, ?, ?, ?, ?)`,
       args: [tenantId, groupJid, ruleType, normalized, new Date().toISOString()],
@@ -360,7 +457,7 @@ export class PromoStore {
     pattern: string
   ): Promise<boolean> {
     const normalized = pattern.trim().toLowerCase();
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'DELETE FROM group_rules WHERE tenant_id = ? AND group_jid = ? AND rule_type = ? AND pattern = ?',
       args: [tenantId, groupJid, ruleType, normalized],
     });
@@ -368,7 +465,7 @@ export class PromoStore {
   }
 
   async listRules(tenantId: string, groupJid: string): Promise<GroupRule[]> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: `SELECT id, tenant_id, group_jid, rule_type, pattern, created_at
             FROM group_rules
             WHERE tenant_id = ? AND (group_jid = ? OR group_jid = '*')
@@ -388,7 +485,7 @@ export class PromoStore {
 
   async incrementStrike(tenantId: string, groupJid: string, userJid: string): Promise<number> {
     const now = new Date().toISOString();
-    await this.client.execute({
+    await this.execute({
       sql: `INSERT INTO user_strikes (tenant_id, group_jid, user_jid, strikes, last_violation_at)
             VALUES (?, ?, ?, 1, ?)
             ON CONFLICT(tenant_id, group_jid, user_jid) DO UPDATE SET
@@ -401,14 +498,14 @@ export class PromoStore {
   }
 
   async resetStrikes(tenantId: string, groupJid: string, userJid: string): Promise<void> {
-    await this.client.execute({
+    await this.execute({
       sql: 'DELETE FROM user_strikes WHERE tenant_id = ? AND group_jid = ? AND user_jid = ?',
       args: [tenantId, groupJid, userJid],
     });
   }
 
   async getStrikes(tenantId: string, groupJid: string, userJid: string): Promise<number> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'SELECT strikes FROM user_strikes WHERE tenant_id = ? AND group_jid = ? AND user_jid = ?',
       args: [tenantId, groupJid, userJid],
     });
@@ -422,7 +519,7 @@ export class PromoStore {
       ? input.messagePreview.slice(0, 240)
       : '[preview hidden for privacy]';
 
-    await this.client.execute({
+    await this.execute({
       sql: `INSERT INTO moderation_logs (
         tenant_id, group_jid, user_jid, message_id, message_preview, reason, source, confidence, action_taken, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -442,7 +539,7 @@ export class PromoStore {
   }
 
   async getGroupStats(tenantId: string, groupJid: string): Promise<GroupStats> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: `SELECT
               COUNT(*) as totalBlocked,
               SUM(CASE WHEN source = 'rules' THEN 1 ELSE 0 END) as byRules,
@@ -466,7 +563,7 @@ export class PromoStore {
     groupJid: string,
     limit = 20
   ): Promise<ModerationLogEntry[]> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: `SELECT id, group_jid, user_jid, message_preview, reason, source, confidence, action_taken, created_at
             FROM moderation_logs
             WHERE tenant_id = ? AND group_jid = ?
@@ -489,7 +586,7 @@ export class PromoStore {
   }
 
   async getAllAuthValues(tenantId: string): Promise<Map<string, string>> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'SELECT key_id, value_json FROM baileys_auth WHERE tenant_id = ?',
       args: [tenantId],
     });
@@ -518,12 +615,12 @@ export class PromoStore {
       })),
     ];
     if (stmts.length > 0) {
-      await this.client.batch(stmts, 'write');
+      await this.executeBatch(stmts);
     }
   }
 
   async getAuthValue(tenantId: string, keyId: string): Promise<string | null> {
-    const res = await this.client.execute({
+    const res = await this.execute({
       sql: 'SELECT value_json FROM baileys_auth WHERE tenant_id = ? AND key_id = ?',
       args: [tenantId, keyId],
     });
@@ -532,7 +629,7 @@ export class PromoStore {
   }
 
   async setAuthValue(tenantId: string, keyId: string, valueJson: string): Promise<void> {
-    await this.client.execute({
+    await this.execute({
       sql: `INSERT INTO baileys_auth (tenant_id, key_id, value_json)
             VALUES (?, ?, ?)
             ON CONFLICT(tenant_id, key_id) DO UPDATE SET value_json = excluded.value_json`,
@@ -541,25 +638,25 @@ export class PromoStore {
   }
 
   async deleteAuthValue(tenantId: string, keyId: string): Promise<void> {
-    await this.client.execute({
+    await this.execute({
       sql: 'DELETE FROM baileys_auth WHERE tenant_id = ? AND key_id = ?',
       args: [tenantId, keyId],
     });
   }
 
   async listAuthTenants(): Promise<string[]> {
-    const res = await this.client.execute(
+    const res = await this.execute(
       "SELECT DISTINCT tenant_id FROM baileys_auth WHERE key_id = 'creds'"
     );
     return res.rows.map((r) => String(r.tenant_id));
   }
 
   async wipeTenantData(tenantId: string): Promise<void> {
-    await this.client.execute({ sql: 'DELETE FROM moderation_logs WHERE tenant_id = ?', args: [tenantId] });
-    await this.client.execute({ sql: 'DELETE FROM user_strikes WHERE tenant_id = ?', args: [tenantId] });
-    await this.client.execute({ sql: 'DELETE FROM group_rules WHERE tenant_id = ?', args: [tenantId] });
-    await this.client.execute({ sql: 'DELETE FROM group_settings WHERE tenant_id = ?', args: [tenantId] });
-    await this.client.execute({ sql: 'DELETE FROM baileys_auth WHERE tenant_id = ?', args: [tenantId] });
+    await this.execute({ sql: 'DELETE FROM moderation_logs WHERE tenant_id = ?', args: [tenantId] });
+    await this.execute({ sql: 'DELETE FROM user_strikes WHERE tenant_id = ?', args: [tenantId] });
+    await this.execute({ sql: 'DELETE FROM group_rules WHERE tenant_id = ?', args: [tenantId] });
+    await this.execute({ sql: 'DELETE FROM group_settings WHERE tenant_id = ?', args: [tenantId] });
+    await this.execute({ sql: 'DELETE FROM baileys_auth WHERE tenant_id = ?', args: [tenantId] });
   }
 
   close(): void {

@@ -388,19 +388,27 @@ export class SessionManager {
     try {
       const groupsMap = await session.socket.groupFetchAllParticipating();
       const ownerJids = getOwnerJids(session.socket.user, session.socket.authState?.creds?.me);
+      const [settingsMap, statsMap] = await Promise.all([
+        this.store.getAllGroupSettings(tenantId),
+        this.store.getAllGroupStats(tenantId),
+      ]);
 
-      const groups = await Promise.all(
-        Object.values(groupsMap)
-          .filter((g) => isParticipantAdmin(g.participants, ownerJids, g.owner, g.ownerJid))
-          .map(async (g) => ({
-            groupJid: g.id,
-            subject: g.subject,
-            participantCount: g.participants.length,
-            isOwnerAdmin: true,
-            settings: await this.store.getGroupSettings(tenantId, g.id),
-            stats: await this.store.getGroupStats(tenantId, g.id),
-          }))
-      );
+      const groups = Object.values(groupsMap)
+        .filter((g) => isParticipantAdmin(g.participants, ownerJids, g.owner, g.ownerJid))
+        .map((g) => ({
+          groupJid: g.id,
+          subject: g.subject,
+          participantCount: g.participants.length,
+          isOwnerAdmin: true,
+          settings:
+            settingsMap.get(g.id) ?? this.store.defaultGroupSettings(tenantId, g.id),
+          stats: statsMap.get(g.id) ?? {
+            totalBlocked: 0,
+            byRules: 0,
+            byAi: 0,
+            uniqueOffenders: 0,
+          },
+        }));
 
       return groups.sort((a, b) => a.subject.localeCompare(b.subject));
     } catch (err) {
